@@ -1,1 +1,257 @@
 
+
+#define BLYNK_TEMPLATE_ID   "TMPL6_NTw_x4e"
+#define BLYNK_TEMPLATE_NAME "DumE Arm"
+#define BLYNK_AUTH_TOKEN    "zAhfSp_e2H4K1HGXwQsZiFH7LWlQ-xeW"
+#define BLYNK_PRINT Serial
+
+char ssid[] = "MA17";
+char pass[] = "markalbin";
+// ====================================================================================
+
+#include <WiFi.h>
+#include <WiFiClient.h>
+#include <BlynkSimpleEsp32.h>
+#include <ESP32Servo.h>
+#include <Wire.h>
+#include <Adafruit_Sensor.h>
+#include <Adafruit_ADXL345_U.h>
+
+// ---------- Pins ----------
+const int BASE_PIN    = 18;
+const int ARM_PIN     = 19;
+const int CURRENT_PIN = 34;   // input-only ADC pin: perfect for a sensor
+const int SDA_PIN     = 21;
+const int SCL_PIN     = 22;
+
+// ---------- Servo limits (degrees) ----------
+const int BASE_MIN = 0, BASE_MAX = 45;
+const int ARM_MIN  = 0, ARM_MAX  = 90;
+const float DEG_PER_STEP = 1.0;     // speed: 1 degree every 20 ms = 50 deg/sec
+
+// ---------- ACS712 settings ----------
+// Sensitivity: 5A version = 0.185 V/A, 20A = 0.100, 30A = 0.066
+const float ACS_SENSITIVITY = 0.185;
+// 10k (top) + 20k (bottom) divider -> ESP32 sees 2/3 of the sensor voltage.
+// So real sensor voltage = ADC voltage x 1.5
+const float DIVIDER_RATIO = 1.5;
+
+// ---------- Health thresholds (tune these after you watch real numbers!) ----------
+const float CURR_WARN = 0.90;   // amps
+const float CURR_BAD  = 1.40;   // amps (2 A adapter limit is 2.0 A)
+const float VIB_WARN  = 0.15;   // g (standard deviation of acceleration)
+const float VIB_BAD   = 0.40;   // g
+const int   FAULT_SECONDS = 3;  // current above CURR_BAD for this long = latch a fault
+
+// ---------- Blynk message budget ----------
+// Free Blynk accounts have a monthly message limit, so we only send often while you're using the arm.
+const int  ACTIVE_INTERVAL_S = 5;        // send every 5 s while arm was used recently
+const int  IDLE_INTERVAL_S   = 120;      // send every 2 min when nothing is happening
+const unsigned long ACTIVE_WINDOW_MS = 60000;  // "recently" = last 60 seconds
+
+// ---------- Globals ----------
+Servo baseServo, armServo;
+float baseAngle = 0, armAngle = 0;     // where the servo is right now
+int   baseTarget = 0, armTarget = 0;   // where we want it to go
+
+Adafruit_ADXL345_Unified accel = Adafruit_ADXL345_Unified(12345);
+bool accelOK = false;
+
+float zeroVolts = 2.5;                 // ACS712 output at 0 A (measured at boot)
+double vibSum = 0, vibSumSq = 0;
+int vibCount = 0;
+
+float lastAmps = 0, lastVib = 0;
+String status = "HEALTHY";
+String lastSentStatus = "";
+bool faultLatched = false;
+int badSeconds = 0;
+int secondsSinceSend = 0;
+unsigned long lastActivityMs = 0;
+
+BlynkTimer timer;
+
+// ---------- Current sensor ----------
+// Reads the ACS712 output voltage (averaged over ~40 ms to smooth out servo noise)
+float readSensorVolts() {
+  long sumMilliVolts = 0;
+  const int N = 64;
+  for (int i = 0; i < N; i++) {
+    sumMilliVolts += analogReadMilliVolts(CURRENT_PIN);
+    delayMicroseconds(600);
+  }
+  float adcVolts = (sumMilliVolts / (float)N) / 1000.0;
+  return adcVolts * DIVIDER_RATIO;
+}
+
+float readCurrentAmps() {
+  float v = readSensorVolts();
+  float amps = (v - zeroVolts) / ACS_SENSITIVITY;
+  amps = fabs(amps);
+  if (amps < 0.03) amps = 0;           // ignore tiny noise
+  return amps;
+}
+
+// ---------- Accelerometer ----------
+// Called every 10 ms. We store the strength of acceleration (always ~1 g at rest).
+// If the arm is shaking or grinding, that number wobbles. We measure the wobble.
+void sampleVibration() {
+  if (!accelOK) return;
+  sensors_event_t e;
+  accel.getEvent(&e);
+  float mag = sqrt(e.acceleration.x * e.acceleration.x +
+                   e.acceleration.y * e.acceleration.y +
+                   e.acceleration.z * e.acceleration.z) / 9.80665;
+  vibSum += mag;
+  vibSumSq += mag * mag;
+  vibCount++;
+}
+
+// ---------- Servo movement ----------
+void stepToward(float &angle, int target) {
+  if (angle < target) angle = min(angle + DEG_PER_STEP, (float)target);
+  else if (angle > target) angle = max(angle - DEG_PER_STEP, (float)target);
+}
+
+void updateServos() {
+  if (faultLatched) return;
+  stepToward(baseAngle, baseTarget);
+  stepToward(armAngle, armTarget);
+  baseServo.write((int)baseAngle);
+  armServo.write((int)armAngle);
+}
+
+void stopArmHere() {
+  baseTarget = (int)baseAngle;
+  armTarget  = (int)armAngle;
+}
+
+// ---------- Health check (runs every 1 second, no internet needed) ----------
+void healthCheck() {
+  // vibration = standard deviation of the last second of samples
+  float vib = 0;
+  if (vibCount > 5) {
+    double mean = vibSum / vibCount;
+    double var = vibSumSq / vibCount - mean * mean;
+    if (var < 0) var = 0;
+    vib = sqrt(var);
+  }
+  vibSum = 0; vibSumSq = 0; vibCount = 0;
+
+  float amps = readCurrentAmps();
+  lastAmps = amps;
+  lastVib = vib;
+
+  // overcurrent protection: a stalled servo pulls a lot of current
+  if (amps > CURR_BAD) badSeconds++; else badSeconds = 0;
+  if (badSeconds >= FAULT_SECONDS && !faultLatched) {
+    faultLatched = true;
+    stopArmHere();
+    Serial.println("!!! OVERCURRENT: arm frozen. Send command 2 (reset) to resume.");
+  }
+
+  if (!accelOK)                                   status = "ACCEL ERROR";
+  else if (faultLatched || amps > CURR_BAD || vib > VIB_BAD) status = "FAULT";
+  else if (amps > CURR_WARN || vib > VIB_WARN)    status = "WARNING";
+  else                                            status = "HEALTHY";
+
+  Serial.printf("Current: %.2f A | Vibration: %.3f g | Status: %s | Base %d Arm %d\n",
+                amps, vib, status.c_str(), (int)baseAngle, (int)armAngle);
+
+  // ----- decide whether to talk to Blynk now -----
+  if (!Blynk.connected()) return;
+  secondsSinceSend++;
+  bool active = (millis() - lastActivityMs) < ACTIVE_WINDOW_MS;
+  int interval = active ? ACTIVE_INTERVAL_S : IDLE_INTERVAL_S;
+
+  if (status != lastSentStatus) {           // status changes are sent immediately
+    Blynk.virtualWrite(V2, status);
+    lastSentStatus = status;
+  }
+  if (secondsSinceSend >= interval) {
+    Blynk.virtualWrite(V0, amps);
+    Blynk.virtualWrite(V1, vib);
+    secondsSinceSend = 0;
+  }
+}
+
+// ---------- Blynk handlers (messages arriving from the app / laptop) ----------
+BLYNK_CONNECTED() {
+  // tell the dashboard where the arm actually is (so the sliders don't make it jump)
+  Blynk.virtualWrite(V3, baseTarget);
+  Blynk.virtualWrite(V4, armTarget);
+  Blynk.virtualWrite(V5, 0);
+  lastSentStatus = "";   // force status to be re-sent
+}
+
+BLYNK_WRITE(V3) {
+  baseTarget = constrain(param.asInt(), BASE_MIN, BASE_MAX);
+  lastActivityMs = millis();
+}
+
+BLYNK_WRITE(V4) {
+  armTarget = constrain(param.asInt(), ARM_MIN, ARM_MAX);
+  lastActivityMs = millis();
+}
+
+BLYNK_WRITE(V5) {
+  int cmd = param.asInt();
+  if (cmd == 1) {                 // emergency stop
+    stopArmHere();
+    Serial.println("E-STOP");
+  } else if (cmd == 2) {          // reset fault
+    faultLatched = false;
+    badSeconds = 0;
+    Serial.println("Fault reset");
+  }
+  lastActivityMs = millis();
+  Blynk.virtualWrite(V5, 0);
+}
+
+// ---------- Setup ----------
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+  Serial.println("\nDum-E starting...");
+
+  // ADC setup + measure the ACS712 "zero current" voltage BEFORE servos start
+  analogReadResolution(12);
+  analogSetPinAttenuation(CURRENT_PIN, ADC_11db);
+  delay(500);
+  float sum = 0;
+  for (int i = 0; i < 20; i++) { sum += readSensorVolts(); delay(10); }
+  zeroVolts = sum / 20.0;
+  Serial.printf("ACS712 zero point: %.3f V (should be near 2.5 V)\n", zeroVolts);
+
+  // Accelerometer
+  Wire.begin(SDA_PIN, SCL_PIN);
+  accelOK = accel.begin();
+  if (accelOK) {
+    accel.setRange(ADXL345_RANGE_4_G);
+    Serial.println("ADXL345 found.");
+  } else {
+    Serial.println("ADXL345 NOT found - check wiring (SDA=21, SCL=22, 3.3V, GND).");
+  }
+
+  // Servos
+  ESP32PWM::allocateTimer(0);
+  ESP32PWM::allocateTimer(1);
+  baseServo.setPeriodHertz(50);
+  armServo.setPeriodHertz(50);
+  baseServo.attach(BASE_PIN, 500, 2400);
+  armServo.attach(ARM_PIN, 500, 2400);
+  baseServo.write(0);
+  armServo.write(0);
+
+  // Blynk (this waits until WiFi + Blynk are connected)
+  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
+
+  timer.setInterval(20L, updateServos);     // move servos smoothly
+  timer.setInterval(10L, sampleVibration);  // read accelerometer
+  timer.setInterval(1000L, healthCheck);    // check health + talk to Blynk
+}
+
+void loop() {
+  Blynk.run();
+  timer.run();
+}
